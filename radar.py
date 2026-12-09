@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -92,9 +93,22 @@ def es_query(topics, size=200):
     }
 
 
+def post_with_retry(url, tries=3, wait=30, **kwargs):
+    """POST, retrying on server errors (5xx) and timeouts, e.g. a short 502."""
+    for attempt in range(1, tries + 1):
+        try:
+            r = requests.post(url, **kwargs)
+            if r.status_code < 500 or attempt == tries:
+                r.raise_for_status()
+                return r
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == tries:
+                raise
+        time.sleep(wait)
+
+
 def fetch_decisions(topics):
-    r = requests.post(ES_SEARCH, json=es_query(topics), headers=UA, timeout=60)
-    r.raise_for_status()
+    r = post_with_retry(ES_SEARCH, json=es_query(topics), headers=UA, timeout=60)
     hits = r.json().get("hits", {}).get("hits", [])
     out = []
     for h in hits:
@@ -138,13 +152,12 @@ def decision_text(d, limit=24000):
 # ---------- source 2: consultations (Fedlex open data) ----------
 
 def sparql(query):
-    r = requests.post(
+    r = post_with_retry(
         FEDLEX_SPARQL,
         data={"query": query},
         headers={**UA, "Accept": "application/sparql-results+json"},
         timeout=90,
     )
-    r.raise_for_status()
     return r.json()["results"]["bindings"]
 
 
@@ -220,6 +233,22 @@ def summarize(d):
     return text
 
 
+def key_works():
+    """Free check (token count, no generation) that the API key is accepted."""
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        return False
+    import anthropic
+    try:
+        anthropic.Anthropic(api_key=key).messages.count_tokens(
+            model=MODEL, messages=[{"role": "user", "content": "Test"}])
+        return True
+    except anthropic.AuthenticationError:
+        return False
+    except Exception:
+        return True  # other trouble (network etc.) is not a key problem
+
+
 # ---------- digest ----------
 
 def build_digest(decisions, consultations, deadlines, errors):
@@ -256,18 +285,38 @@ def build_digest(decisions, consultations, deadlines, errors):
     return "\n".join(parts)
 
 
-def open_issue(title, body):
+def github(method, path, **kwargs):
     repo = os.environ["GITHUB_REPOSITORY"]
-    token = os.environ["GITHUB_TOKEN"]
-    r = requests.post(
-        f"https://api.github.com/repos/{repo}/issues",
-        json={"title": title, "body": body[:65000]},
-        headers={"Authorization": f"Bearer {token}",
+    r = requests.request(
+        method, f"https://api.github.com/repos/{repo}/{path}",
+        headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
                  "Accept": "application/vnd.github+json"},
-        timeout=30,
-    )
+        timeout=30, **kwargs)
     r.raise_for_status()
-    print("Issue opened:", r.json().get("html_url"))
+    return r.json()
+
+
+def open_issue(title, body):
+    url = github("POST", "issues", json={"title": title, "body": body[:65000]})["html_url"]
+    print("Issue opened:", url)
+    return url
+
+
+STATUS_TITLE = "Radar-Status"
+
+
+def post_status(text):
+    """Daily heartbeat: a comment on the open issue "Radar-Status". GitHub
+    emails each new comment, so a missing email means the run did not happen."""
+    issues = github("GET", "issues", params={"state": "open", "per_page": 100})
+    number = next((i["number"] for i in issues if i["title"] == STATUS_TITLE), None)
+    if number is None:
+        number = github("POST", "issues", json={
+            "title": STATUS_TITLE,
+            "body": "Hier meldet sich der Radar nach jedem Lauf mit einem Kommentar. "
+                    "Offen lassen: GitHub schickt für jeden Kommentar eine E-Mail."})["number"]
+    github("POST", f"issues/{number}/comments", json={"body": text})
+    print("Status posted:", text)
 
 
 # ---------- modes ----------
@@ -361,22 +410,55 @@ def main():
         print(f"Seeded {len(new_decisions)} decisions, {len(new_consultations)} consultations.")
         return
 
+    # A decision whose summary failed is listed, but not marked as seen, so the
+    # next run reports it again with a summary. A rejected API key stops further
+    # summary attempts and is reported once, with what to do.
+    failed = set()
+    key_rejected = False
     for d in new_decisions:
+        if key_rejected:
+            failed.add(d["id"])
+            continue
         try:
             d["summary"] = summarize(d)
         except Exception as e:
-            errors.append(f"Zusammenfassung {d['ref'] or d['id']}: {e}")
+            failed.add(d["id"])
+            if getattr(e, "status_code", None) in (401, 403):
+                key_rejected = True
+                errors.append("Claude API lehnt den Schlüssel ab (" + str(e.status_code) +
+                              "). Bitte das Secret ANTHROPIC_API_KEY unter Settings → "
+                              "Secrets and variables → Actions erneuern.")
+            else:
+                errors.append(f"Zusammenfassung {d['ref'] or d['id']}: {e}")
+    if failed:
+        errors.append(f"{len(failed)} Entscheid(e) ohne Zusammenfassung kommen im "
+                      "nächsten Lauf nochmals.")
 
     body = build_digest(new_decisions, new_consultations, deadlines, errors)
+    live = "--dry-run" not in args and os.environ.get("GITHUB_TOKEN")
+    digest_url = ""
     if not body:
         print("Nothing new.")
-        return
-    if "--dry-run" in args or not os.environ.get("GITHUB_TOKEN"):
-        print(body)
+    elif live:
+        digest_url = open_issue(f"Radar {date.today().isoformat()}", body)
     else:
-        open_issue(f"Radar {date.today().isoformat()}", body)
+        print(body)
 
-    seen["decisions"] += [d["id"] for d in new_decisions]
+    status = (f"{'⚠️' if errors else '✅'} Lauf {date.today().isoformat()}: "
+              f"{len(new_decisions)} neue Entscheide, {len(new_consultations)} neue "
+              f"Vernehmlassungen, {len(deadlines)} Fristen.")
+    if not key_rejected and not key_works():
+        status += "\n\n⚠️ Der Claude-API-Schlüssel funktioniert nicht: Zusammenfassungen fehlen."
+    if errors:
+        status += "\n\n" + "\n".join(f"- {e}" for e in errors)
+    if digest_url:
+        status += f"\n\nDigest: {digest_url}"
+    if live:
+        post_status(status)
+    else:
+        print("\n" + status)
+
+    seen["decisions"] += [d["id"] for d in new_decisions if d["id"] not in failed]
     seen["consultations"] += [c["id"] for c in new_consultations]
     seen["warned"] += [c["id"] for c in deadlines]
     save_seen(seen)

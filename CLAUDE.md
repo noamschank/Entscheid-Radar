@@ -35,6 +35,18 @@ change in plain words, keep the code small, one Python file (radar.py).
   terms. Each decision in the digest shows which topics matched ("Treffer"),
   to make tuning easy. Mode `check` prints counts per topic.
 
+## Status (2026-12-09)
+- Issue #8: the API key was rejected (401). A rejected key now gives one
+  clear error line; decisions without summary are not marked as seen, so
+  they come back in the next run. The two decisions from #8 were removed
+  from seen.json for that reason.
+- Issue #7: entscheidsuche.ch returned 502. Source requests now retry up to
+  3 times, 30 s apart, on server errors and timeouts.
+- Daily heartbeat: every normal run comments on the open issue
+  "Radar-Status" (created if missing). GitHub emails each comment, so Noam
+  gets one email a day. The comment also checks the API key with a free
+  token-count call.
+
 ## Rules
 - Secrets only from env (ANTHROPIC_API_KEY, GITHUB_TOKEN). Never in code.
 - Be polite to entscheidsuche.ch: few requests, generic User-Agent, no email
